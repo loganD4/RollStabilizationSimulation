@@ -1,0 +1,311 @@
+import matplotlib.pyplot as plt
+import random
+import numpy as np
+
+
+filter = True
+filterMode = "kalman"  # options: "abg", "kalman", "rolling", "raw"
+
+deadband = 0.3
+
+sampleWindow = 7
+
+theta = 20 #starting angle
+rotVelocity = 0 #rotational velocity
+
+I = 1 #moment of inertia
+dt = 0.01 #time step
+targetAngle = 0 #self explanatory
+
+damping = .15
+
+Kp = 4.0
+Ki = 0.6
+Kd = 1.7
+
+previousError = targetAngle - theta #starting at 0
+Iterm = 0 #I
+
+angles = []
+measuredAngles = []
+times = []
+torques = []
+rollAverage = []
+averageTheta = []
+
+abgFilteredAngles = []
+abgEstimatedVelocities = []
+abgEstimatedAccelerations = []
+
+kalmanFilteredAngles = []
+kalmanEstimatedVelocities = []
+
+controlAngles = []
+
+sampledTimes = []
+
+
+class AlphaBetaGammaFilter:
+    def __init__(self, x0=0.0, v0=0.0, a0=0.0, alpha=0.8, beta=0.2, gamma=0.05):
+        self.x = x0
+        self.v = v0
+        self.a = a0
+
+        self.alpha = alpha
+        self.beta = beta
+        self.gamma = gamma
+
+    def update(self, measurement, dt):
+        # Predict
+        x_pred = self.x + self.v * dt + 0.5 * self.a * dt**2
+        v_pred = self.v + self.a * dt
+        a_pred = self.a
+
+        # Residual
+        residual = measurement - x_pred
+
+        # Correct
+        self.x = x_pred + self.alpha * residual
+        self.v = v_pred + (self.beta / dt) * residual
+        self.a = a_pred + (2 * self.gamma / dt**2) * residual
+
+        return self.x, self.v, self.a
+
+
+class KalmanFilter:
+    def __init__(self, x0=0.0, v0=0.0):
+        # state vector:
+        # x[0] = angle
+        # x[1] = angular velocity
+        self.x = np.array([
+            [x0],
+            [v0]
+        ])
+
+        # estimate uncertainty
+        self.P = np.array([
+            [1.0, 0.0],
+            [0.0, 1.0]
+        ])
+
+        # state transition model
+        self.F = np.array([
+            [1.0, dt],
+            [0.0, 1.0]
+        ])
+
+        # measurement model
+        # sensor only measures angle, not angular velocity
+        self.H = np.array([
+            [1.0, 0.0]
+        ])
+
+        # process noise
+        # higher values = trust the model less
+        self.Q = np.array([
+            [0.001, 0.0],
+            [0.0, 0.01]
+        ])
+
+        # measurement noise
+        # sensor noise standard deviation is about 2.0 degrees,
+        # so variance is 2.0^2 = 4.0
+        self.R = np.array([
+            [4.0]
+        ])
+
+        # identity matrix
+        self.I = np.eye(2)
+
+    def update(self, measurement):
+        # Predict
+        x_pred = self.F @ self.x
+        P_pred = self.F @ self.P @ self.F.T + self.Q
+
+        # Residual
+        z = np.array([
+            [measurement]
+        ])
+
+        residual = z - self.H @ x_pred
+
+        # Residual uncertainty
+        S = self.H @ P_pred @ self.H.T + self.R
+
+        # Kalman gain
+        K = P_pred @ self.H.T @ np.linalg.inv(S)
+
+        # Correct
+        self.x = x_pred + K @ residual
+        self.P = (self.I - K @ self.H) @ P_pred
+
+        filteredAngle = self.x[0, 0]
+        estimatedVelocity = self.x[1, 0]
+
+        return filteredAngle, estimatedVelocity
+
+
+abg = AlphaBetaGammaFilter(
+    x0=theta,
+    v0=0,
+    a0=0,
+    alpha=0.4,
+    beta=0.1,
+    gamma=0.01
+)
+
+
+kf = KalmanFilter(
+    x0=theta,
+    v0=0
+)
+
+
+for i in range(5000):
+    t = i * dt #simulating time
+
+    disturbance = 0
+    if 10 < t < 10.2:
+        disturbance = -30
+
+    measuredTheta = theta + random.gauss(0, 2.0) #adds noise to what the read angle will be
+
+    abgFilteredTheta, abgEstimatedOmega, abgEstimatedAccel = abg.update(measuredTheta, dt)
+    kalmanFilteredTheta, kalmanEstimatedOmega = kf.update(measuredTheta)
+
+    error = targetAngle - measuredTheta
+    rollingFilteredTheta = measuredTheta
+
+    if i % sampleWindow == 0:
+        rollAverage.append(measuredTheta)
+        if len(rollAverage) > 5:
+            rollAverage.pop(0)
+
+        rollingFilteredTheta = sum(rollAverage) / len(rollAverage)
+        averageTheta.append(rollingFilteredTheta)
+        sampledTimes.append(t)
+
+    elif len(rollAverage) > 0:
+        rollingFilteredTheta = sum(rollAverage) / len(rollAverage)
+
+    if filter:
+        if filterMode == "abg":
+            error = targetAngle - abgFilteredTheta
+            controlAngles.append(abgFilteredTheta)
+        elif filterMode == "kalman":
+            error = targetAngle - kalmanFilteredTheta
+            controlAngles.append(kalmanFilteredTheta)
+        elif filterMode == "rolling":
+            error = targetAngle - rollingFilteredTheta
+            controlAngles.append(rollingFilteredTheta)
+        else:
+            error = targetAngle - measuredTheta
+            controlAngles.append(measuredTheta)
+    else:
+        error = targetAngle - measuredTheta
+        controlAngles.append(measuredTheta)
+
+    if abs(error) < deadband:
+        error = 0
+
+    P = Kp * error
+    Iterm += error * dt
+
+    # anti-windup clamp
+    Iterm = max(-20, min(20, Iterm)) 
+
+    D = (error - previousError) / dt
+
+    torque = Kp * error + Ki * Iterm + Kd * D
+
+    # motor torque limit
+    torque = max(-10, min(10, torque))
+
+    angAccel = ((torque + disturbance) - damping * rotVelocity) / I # the force affecting the velocity is lessened by factors such as air resistance 
+                                           #which is proportional to the velocity
+
+    rotVelocity += angAccel * dt
+    theta += rotVelocity * dt
+
+    angles.append(theta)    
+    measuredAngles.append(measuredTheta)
+
+    abgFilteredAngles.append(abgFilteredTheta)
+    abgEstimatedVelocities.append(abgEstimatedOmega)
+    abgEstimatedAccelerations.append(abgEstimatedAccel)
+
+    kalmanFilteredAngles.append(kalmanFilteredTheta)
+    kalmanEstimatedVelocities.append(kalmanEstimatedOmega)
+
+    times.append(t)
+    torques.append(torque)
+
+    previousError = error
+
+
+plt.figure(1)
+plt.plot(times, angles, label="True Angle")
+plt.axhline(targetAngle, linestyle="--", label="Target Angle")
+plt.xlabel("Time (s)")
+plt.ylabel("Roll angle (deg)")
+plt.title("True Roll Angle")
+plt.legend()
+plt.grid()
+plt.show()
+
+
+plt.figure(2)
+plt.plot(times, measuredAngles, label="Measured Angle")
+plt.plot(times, abgFilteredAngles, label="ABG Filtered Angle")
+plt.plot(times, kalmanFilteredAngles, label="Kalman Filtered Angle")
+plt.plot(sampledTimes, averageTheta, label="Rolling Average")
+plt.plot(times, angles, label="True Angle")
+
+plt.xlabel("Time (s)")
+plt.ylabel("Angle (deg)")
+plt.title("True vs Measured vs Filtered Angle")
+plt.legend()
+plt.grid()
+plt.show()
+
+
+# plt.figure(3)
+# plt.plot(times, torques, label="Control Torque")
+# plt.xlabel("Time (s)")
+# plt.ylabel("Torque")
+# plt.title("PID Control Torque")
+# plt.legend()
+# plt.grid()
+# plt.show()
+
+
+# plt.figure(4)
+# plt.plot(times, abgEstimatedVelocities, label="ABG Estimated Angular Velocity")
+# plt.plot(times, kalmanEstimatedVelocities, label="Kalman Estimated Angular Velocity")
+# plt.xlabel("Time (s)")
+# plt.ylabel("Angular Velocity")
+# plt.title("Estimated Angular Velocity")
+# plt.legend()
+# plt.grid()
+# plt.show()
+
+
+# plt.figure(5)
+# plt.plot(times, abgEstimatedAccelerations, label="ABG Estimated Angular Acceleration")
+# plt.xlabel("Time (s)")
+# plt.ylabel("Angular Acceleration")
+# plt.title("Estimated Angular Acceleration")
+# plt.legend()
+# plt.grid()
+# plt.show()
+
+
+plt.figure(6)
+plt.plot(times, controlAngles, label="Angle Fed Into PID")
+plt.plot(times, angles, label="True Angle")
+plt.xlabel("Time (s)")
+plt.ylabel("Angle (deg)")
+plt.title("Control Input Angle vs True Angle")
+plt.legend()
+plt.grid()
+plt.show()
